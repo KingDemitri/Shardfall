@@ -7,6 +7,7 @@
 // Rolls retrigger the hit on a grid with uneven gaps; crush rate, pitch and level drift per repeat.
 #pragma once
 #include "SfSample.h"
+#include "SfSequencer.h"
 #include <atomic>
 
 namespace sf
@@ -229,7 +230,8 @@ public:
         for (auto& v : voices) if (v.active && v.note == note) v.released = true;
     }
 
-    void noteOn (int note, float velocity, const Params& p, float bpm)
+    // picks (optional): per layer, a fixed sound (taken modulo the pool size) or -1 for the usual Random / Cycle pick
+    void noteOn (int note, float velocity, const Params& p, float bpm, const int* picks = nullptr)
     {
         if (pools == nullptr) return;
         // same key: retrigger that voice (a cut, like a sampler's choke); else a free one; else the oldest
@@ -264,7 +266,8 @@ public:
             if (! lp.on || pool.empty()) continue;
             int idx = 0;
             const int n = (int) pool.size();
-            if (lp.pick == 1) { idx = cycle[l] % n; cycle[l] = (cycle[l] + 1) % n; }
+            if (picks != nullptr && picks[l] >= 0) idx = picks[l] % n;
+            else if (lp.pick == 1) { idx = cycle[l] % n; cycle[l] = (cycle[l] + 1) % n; }
             else
             {
                 idx = std::min (n - 1, (int) (rng.next() * (float) n));

@@ -190,13 +190,123 @@ static void neutral (ShardProcessor& p)
     p.setParam ("tailDecay", 10); p.setParam ("velSens", 0);
 }
 
+
+// plays the transport for 'bars' bars at 'bpm'; returns, per bar, which 16th steps had a hit (from hitFlash counts per block)
+static std::vector<std::array<int, 16>> runTransport (ShardProcessor& p, FakeHead& head, int bars, double bpm, double sr = 48000, int block = 128,
+                                                      bool playing = true)
+{
+    head.bpm = bpm; head.playing = playing; head.ppq = 0.0;
+    std::vector<std::array<int, 16>> out ((size_t) bars);
+    for (auto& b : out) b.fill (0);
+    AudioBuffer<float> buf (2, block);
+    const double ppqPerBlock = bpm / 60.0 / sr * block;
+    int seen = p.hitFlash[1].load();
+    while (head.ppq < bars * 4.0)
+    {
+        MidiBuffer m;
+        buf.clear();
+        p.processBlock (buf, m);
+        const int now = p.hitFlash[1].load();
+        if (now != seen)
+        {
+            const int k = (int) std::ceil (head.ppq * 4.0 - 1e-9); // the step that started in this block (blocks are shorter than a 16th)
+            if (k / 16 < bars) out[(size_t) (k / 16)][(size_t) (k % 16)] = 1;
+            seen = now;
+        }
+        head.ppq += ppqPerBlock;
+    }
+    return out;
+}
+
+static void testSequencer()
+{
+    auto p = make (48000, 128);
+    FakeHead head; p->setPlayHead (&head);
+    loadTestSounds (*p);
+    p->setParam ("seqOn", 1);
+    p->loadStarterPattern (0); // Saint
+    p->setParam ("seqRatchets", 0); // count plain hits first
+    const auto bars = runTransport (*p, head, 33, 136);
+    int changed = 0, exact = 0, hits = 0;
+    for (size_t b = 1; b < 33; ++b)
+    {
+        int d = 0;
+        for (int k = 0; k < 16; ++k) { d += bars[b][(size_t) k] != bars[b - 1][(size_t) k]; hits += bars[b][(size_t) k]; }
+        changed += d; exact += d == 0;
+    }
+    const double share = changed / (32.0 * 16.0);
+    CHECK (hits > 32 * 5, "the sequencer plays the pattern in time with the transport (" + String (hits / 32.0, 1) + " hits per bar)");
+    CHECK (share > 0.15 && share < 0.45, "Mutate 30%: about 30% of steps change from bar to bar, like SRA's 20-40% (" + String (roundToInt (share * 100)) + "%)");
+    CHECK (exact == 0, "no bar repeats the one before exactly (Repeats off)");
+    // Mutate 0: the written pattern, exactly, every bar
+    p->setParam ("seqMutate", 0);
+    const auto still = runTransport (*p, head, 8, 136);
+    bool steady = true;
+    const auto pat = p->getPattern();
+    for (size_t b = 1; b < 8; ++b)
+        for (int k = 0; k < 16; ++k) steady &= still[b][(size_t) k] == (int) (pat.steps[(size_t) k].on && pat.steps[(size_t) k].chance > 0.999f) || pat.steps[(size_t) k].chance < 0.999f;
+    p->setParam ("seqRepeats", 1);
+    const auto still2 = runTransport (*p, head, 8, 136);
+    int diff = 0; for (size_t b = 1; b < 8; ++b) for (int k = 0; k < 16; ++k) if (pat.steps[(size_t) k].chance > 0.999f) diff += still2[b][(size_t) k] != still2[b - 1][(size_t) k];
+    CHECK (steady && diff == 0, "Mutate 0 with Repeats on plays the written steps exactly");
+    // stopped transport: silence
+    p->setParam ("seqMutate", 30); p->setParam ("seqRepeats", 0);
+    run (*p, 1.0, 48000, 128, nullptr, false);
+    const int before = p->hitFlash[1].load();
+    runTransport (*p, head, 4, 136, 48000, 128, false);
+    CHECK (p->hitFlash[1].load() == before, "nothing plays while the transport is stopped");
+    // 64 steps: bars 2-4 written differently are heard
+    auto pat64 = p->getPattern();
+    for (int k = 0; k < sf::kMaxSteps; ++k) { pat64.steps[(size_t) k].on = k >= 48; pat64.steps[(size_t) k].chance = 1.0f; }
+    p->setPattern (pat64);
+    p->setParam ("seqMutate", 0); p->setParam ("seqRepeats", 1); p->setParam ("seqLength", 2);
+    const auto b64 = runTransport (*p, head, 8, 136);
+    int early = 0, late = 0;
+    for (size_t b = 0; b < 8; ++b) for (int k = 0; k < 16; ++k) (b % 4 == 3 ? late : early) += b64[b][(size_t) k];
+    CHECK (early == 0 && late == 32, "a 64-step pattern plays its fourth bar only where written (" + String (late) + " hits in bar 4s, " + String (early) + " elsewhere)");
+    // ratchets: about one per bar
+    p->setParam ("seqLength", 0); p->loadStarterPattern (0); p->setParam ("seqMutate", 30); p->setParam ("seqRatchets", 1);
+    for (int l = 0; l < 3; ++l) p->setParam (shard::layerId (l, "on"), 0);
+    p->setParam ("ta_on", 0); p->setParam ("bo_on", 1);
+    {
+        AudioBuffer<float> click (2, 2400); // a 2 ms click: each ratchet hit (28 ms apart at 136 BPM) stands alone
+        for (int i = 0; i < 2400; ++i) { const float v = noiseAt ((uint32) i) * std::exp (-(float) i / 96.0f); click.setSample (0, i, v); click.setSample (1, i, v); }
+        p->clearLayer (1); p->addBuffer (1, click, 48000, "Click");
+    }
+    neutral (*p); // no metal ring or lifted tail between hits
+    std::vector<float> outBuf;
+    {
+        head.bpm = 136; head.playing = true; head.ppq = 0.0;
+        AudioBuffer<float> buf (2, 128);
+        while (head.ppq < 32 * 4.0) { MidiBuffer m; buf.clear(); p->processBlock (buf, m); for (int i = 0; i < 128; ++i) outBuf.push_back (buf.getSample (0, i)); head.ppq += 136.0 / 60.0 / 48000.0 * 128; }
+    }
+    // count onsets on 1/32 off-grid positions (ratchet repeats land between 16ths)
+    const double s32 = 60.0 / 136.0 / 8.0;
+    int offGrid = 0;
+    for (double t = s32; t < 32 * 4 * 60.0 / 136.0; t += s32 * 2)
+        if (rmsDb (outBuf, 48000, t, t + 0.004) - rmsDb (outBuf, 48000, t - 0.006, t - 0.002) > 12.0) ++offGrid;
+    CHECK (offGrid > 32 * 0.4 && offGrid < 32 * 4.0, "about one ratchet per bar (" + String (offGrid / 32.0, 2) + " in-between 1/32 hits per bar; each ratchet adds 1-2)");
+    // the pattern is saved, reloaded and undoable
+    auto pt = p->getPattern(); pt.steps[5].pitch = 7; pt.steps[5].ratchet = true; p->setPattern (pt);
+    MemoryBlock mb; p->getStateInformation (mb);
+    auto q = make();
+    q->setStateInformation (mb.getData(), (int) mb.getSize());
+    CHECK (q->getPattern().hash() == p->getPattern().hash(), "the step pattern is saved with the project");
+    p->checkpoint (false);
+    auto pt2 = p->getPattern(); pt2.steps[5].pitch = -3; p->setPattern (pt2); p->checkpoint();
+    CHECK (p->undo() && p->getPattern().steps[5].pitch == 7, "undo takes back a step edit");
+    p->applyFactoryPreset (2);
+    CHECK (p->getParam ("seqOn") > 0.5f, "loading a factory preset leaves the sequencer running");
+    p->setPlayHead (nullptr);
+}
+
 // ---------------------------------------------------------------------------------------------
 static void testHelpCoverage()
 {
     int missing = 0;
     for (auto& d : shard::paramTable()) if (shardhelp::helpFor (d.id).isEmpty()) { ++missing; std::cout << "  no help for " << d.id << std::endl; }
     for (auto* k : { "ui.logo", "ui.preset", "ui.save", "ui.undo", "ui.redo", "ui.help", "ui.vary", "ui.pool", "ui.load", "ui.clear", "ui.audition",
-                     "ui.capSource", "ui.capLength", "ui.capTarget", "ui.capSlice", "ui.capRec" })
+                     "ui.capSource", "ui.capLength", "ui.capTarget", "ui.capSlice", "ui.capRec", "ui.seqGrid", "ui.seqPattern" })
         if (shardhelp::helpFor (k).isEmpty()) { ++missing; std::cout << "  no help for " << k << std::endl; }
     CHECK (missing == 0, "every parameter and control has hover help (" + String ((int) shard::paramTable().size()) + " parameters)");
 }
@@ -500,10 +610,39 @@ static void renderReel (const File& outDir)
     const auto& fp = ShardProcessor::factoryPresets();
     AudioBuffer<float> reel (2, 1);
     std::vector<float> L, R;
+    const bool useSeq = SystemStats::getEnvironmentVariable ("SF_REEL_SEQ", {}).isNotEmpty();
     for (int i = 0; i < (int) fp.size(); ++i)
     {
         p->applyFactoryPreset (i);
         const bool hold = p->getParam ("holdOn") > 0.5f;
+        if (useSeq && ! hold)
+        {
+            // the measured SRA patterns, matched to the presets named after their tracks
+            const String nm = fp[(size_t) i].name;
+            const int pat = nm.contains ("Split") ? 1 : nm.contains ("Taste") ? 2 : nm.contains ("Vessel") ? 3 : (nm.contains ("Saint") || i % 2 == 0) ? 0 : 4;
+            p->loadStarterPattern (pat);
+            p->setParam ("seqOn", 1);
+            head.bpm = pat == 3 ? 96 : (pat == 2 ? 156 : 136);
+            head.ppq = 0; head.playing = true;
+            const double stepS = 60.0 / head.bpm / 4.0;
+            const int total = (int) ((32 * stepS + 1.2) * sr);
+            AudioBuffer<float> buf (2, 256);
+            for (int pos = 0; pos < total; pos += 256)
+            {
+                MidiBuffer m; buf.clear();
+                head.playing = pos < (int) (32 * stepS * sr);
+                p->processBlock (buf, m);
+                for (int k = 0; k < 256; ++k) { L.push_back (buf.getSample (0, k)); R.push_back (buf.getSample (1, k)); }
+                head.ppq += head.bpm / 60.0 / sr * 256;
+            }
+            p->setParam ("seqOn", 0);
+            std::cout << "  reel " << i + 1 << ": " << fp[(size_t) i].category << " / " << nm << " (pattern " << ShardProcessor::starterPatternNames()[pat] << ")" << std::endl;
+            MidiBuffer off; off.addEvent (MidiMessage::allNotesOff (1), 0); buf.clear(); p->processBlock (buf, off);
+            run (*p, 2.0, sr, 256, nullptr, false);
+            for (int k = 0; k < (int) (0.6 * sr); ++k) { L.push_back (0); R.push_back (0); }
+            continue;
+        }
+        head.bpm = bpm;
         struct N { int st, note, len; };
         std::vector<N> pat;
         if (hold) pat = { { 0, 60, 7 }, { 8, 63, 7 }, { 16, 58, 15 } };
@@ -568,6 +707,7 @@ static void testEditor (const File& outDir)
     auto p = make();
     loadTestSounds (*p);
     p->editorScale = 1.0f;
+    p->scaleFromProject = true;
     std::unique_ptr<ShardEditor> ed (dynamic_cast<ShardEditor*> (p->createEditor()));
     CHECK (ed != nullptr && ed->getWidth() == ShardEditor::W && ed->getHeight() == ShardEditor::H, "editor opens at its saved size");
     int zero = 0;
@@ -636,6 +776,7 @@ static void testClickStorm (const File& outDir)
     auto p = make();
     loadTestSounds (*p);
     p->editorScale = 1.0f;
+    p->scaleFromProject = true;
     std::unique_ptr<ShardEditor> ed (dynamic_cast<ShardEditor*> (p->createEditor()));
     ed->setOpaque (true);
     ed->addToDesktop (0);
@@ -775,6 +916,7 @@ int main (int argc, char** argv)
     testRollsAndHold();
     testGlue();
     testCapture();
+    testSequencer();
     testUndo();
     testStateRoundTrip (outDir);
     testEditor (outDir);

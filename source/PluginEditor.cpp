@@ -386,6 +386,149 @@ void LayerCard::tick()
     }
 }
 
+// ============================================================ step grid
+StepGrid::StepGrid (ShardProcessor& p) : proc (p)
+{
+    setTooltip (shardhelp::helpFor ("ui.seqGrid"));
+}
+
+int StepGrid::length() const { return 16 << jlimit (0, 2, roundToInt (proc.getParam ("seqLength"))); }
+
+Rectangle<float> StepGrid::cellBounds (int k) const
+{
+    const int L = length();
+    const int perRow = L <= 32 ? L : 32;
+    const int rows = L <= 32 ? 1 : 2;
+    const auto b = getLocalBounds().toFloat();
+    const float w = b.getWidth() / (float) perRow, h = b.getHeight() / (float) rows;
+    return { b.getX() + w * (float) (k % perRow), b.getY() + h * (float) (k / perRow), w, h };
+}
+
+int StepGrid::stepAt (Point<float> pt) const
+{
+    for (int k = 0; k < length(); ++k) if (cellBounds (k).contains (pt)) return k;
+    return -1;
+}
+
+void StepGrid::paint (Graphics& g)
+{
+    const auto pat = proc.getPattern();
+    const int L = length();
+    const int now = proc.seqStep.load();
+    const bool running = proc.getParam ("seqOn") > 0.5f && now >= 0;
+    for (int k = 0; k < L; ++k)
+    {
+        const auto& st = pat.steps[(size_t) k];
+        auto c = cellBounds (k).reduced (L > 16 ? 1.5f : 3.0f, 3.0f);
+        const bool beat = (k % 4) == 0;
+        g.setColour (beat ? pal::panelHi.brighter (0.06f) : pal::panelHi);
+        g.fillRoundedRectangle (c, 4.0f);
+        const bool played = k < 32 ? ((shownLo >> k) & 1) != 0 : ((shownHi >> (k - 32)) & 1) != 0;
+        if (st.on)
+        {
+            auto fill = c.reduced (2.0f);
+            fill = fill.withTrimmedTop (fill.getHeight() * (1.0f - jlimit (0.05f, 1.0f, st.level)));
+            const float a = running && ! played ? 0.3f : (st.chance < 0.999f ? 0.65f : 1.0f);
+            g.setColour (pal::accent.withAlpha (a));
+            g.fillRoundedRectangle (fill, 3.0f);
+        }
+        else if (running && played)
+        {
+            g.setColour (pal::violet.withAlpha (0.55f)); // not written, but Mutate added it this time round
+            g.fillRoundedRectangle (c.reduced (2.0f).withTrimmedTop (c.getHeight() * 0.55f), 3.0f);
+        }
+        if (st.ratchet)
+        {
+            g.setColour (pal::goldHi);
+            for (int r = 0; r < 3; ++r) g.fillRect (c.getX() + 4.0f + (float) r * 4.0f, c.getY() + 4.0f, 2.0f, 6.0f);
+        }
+        if (st.pitch != 0 && c.getWidth() > 20.0f)
+        {
+            g.setColour (pal::text); g.setFont (pal::font (10.5f, true));
+            g.drawText ((st.pitch > 0 ? "+" : "") + String (st.pitch), c.withTrimmedTop (c.getHeight() - 14.0f), Justification::centred);
+        }
+        if (! st.lock) { g.setColour (pal::violet); g.fillEllipse (c.getRight() - 8.0f, c.getY() + 4.0f, 4.0f, 4.0f); }
+        g.setColour (running && k == now ? pal::goldHi : pal::border);
+        g.drawRoundedRectangle (c, 4.0f, running && k == now ? 2.0f : 1.0f);
+    }
+}
+
+void StepGrid::tick()
+{
+    const int now = proc.seqStep.load();
+    const uint64_t lo = proc.seqPlayedLo.load(), hi = proc.seqPlayedHi.load(), h = proc.getPattern().hash() ^ (uint64_t) length();
+    if (now != shownStep || lo != shownLo || hi != shownHi || h != shownHash) { shownStep = now; shownLo = lo; shownHi = hi; shownHash = h; repaint(); }
+}
+
+void StepGrid::mouseDown (const MouseEvent& e)
+{
+    const int k = stepAt (e.position);
+    if (k < 0) return;
+    proc.noteUserActivity();
+    if (e.mods.isPopupMenu()) { showStepMenu (k); return; }
+    dragStep = k;
+    dragged = false;
+    dragStartLevel = proc.getPattern().steps[(size_t) k].level;
+}
+
+void StepGrid::mouseDrag (const MouseEvent& e)
+{
+    if (dragStep < 0 || std::abs (e.getDistanceFromDragStartY()) < 3) return;
+    dragged = true;
+    auto p = proc.getPattern();
+    auto& st = p.steps[(size_t) dragStep];
+    st.on = true;
+    st.level = jlimit (0.05f, 1.0f, dragStartLevel - (float) e.getDistanceFromDragStartY() / (float) jmax (40, (int) cellBounds (dragStep).getHeight()));
+    proc.setPattern (p);
+    repaint();
+}
+
+void StepGrid::mouseUp (const MouseEvent&)
+{
+    if (dragStep >= 0 && ! dragged)
+    {
+        auto p = proc.getPattern();
+        p.steps[(size_t) dragStep].on = ! p.steps[(size_t) dragStep].on;
+        proc.setPattern (p);
+        repaint();
+    }
+    dragStep = -1;
+}
+
+void StepGrid::showStepMenu (int k)
+{
+    const auto st = proc.getPattern().steps[(size_t) k];
+    PopupMenu m, chance, pitch;
+    m.addSectionHeader ("Step " + String (k + 1));
+    for (int c : { 100, 75, 50, 25 }) chance.addItem (100 + c, String (c) + "%", true, std::abs (st.chance * 100.0f - (float) c) < 1.0f);
+    for (int pt = 12; pt >= -12; --pt) pitch.addItem (300 + pt + 12, (pt > 0 ? "+" : "") + String (pt) + " st", true, st.pitch == pt);
+    m.addItem (1, "On", true, st.on);
+    m.addSubMenu ("Chance", chance);
+    m.addSubMenu ("Pitch", pitch);
+    m.addItem (2, "Always ratchet (3 x 1/32)", true, st.ratchet);
+    m.addItem (3, "Same sound every time (unless swapped)", true, st.lock);
+    m.addItem (4, "Pick a new sound for this step");
+    Component::SafePointer<StepGrid> safe (this);
+    m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (cellBounds (k).toNearestInt())),
+                     [safe, k] (int r) { if (safe != nullptr) safe->handleStepMenu (k, r); });
+}
+
+void StepGrid::handleStepMenu (int k, int r)
+{
+    if (r == 0) return;
+    auto p = proc.getPattern();
+    auto& st = p.steps[(size_t) k];
+    if (r == 1) st.on = ! st.on;
+    else if (r == 2) st.ratchet = ! st.ratchet;
+    else if (r == 3) st.lock = ! st.lock;
+    else if (r == 4) st.seed = (uint32_t) Random::getSystemRandom().nextInt();
+    else if (r >= 300) st.pitch = r - 312;
+    else if (r >= 100) st.chance = (float) (r - 100) / 100.0f;
+    proc.noteUserActivity();
+    proc.setPattern (p);
+    repaint();
+}
+
 // ============================================================ editor
 ShardEditor::ShardEditor (ShardProcessor& p)
     : AudioProcessorEditor (p), proc (p),
@@ -406,9 +549,16 @@ ShardEditor::ShardEditor (ShardProcessor& p)
       holdLoop (p.apvts, "holdLoop", "Loop"), holdDuty (p.apvts, "holdDuty", "Duty"), holdStep (p.apvts, "holdStep", "Step"),
       holdScan (p.apvts, "holdScan", "Scan"), release (p.apvts, "release", "Release"),
       widthLo (p.apvts, "widthLo", "Width Lo"), widthHi (p.apvts, "widthHi", "Width Hi"), spread (p.apvts, "spread", "Spread"),
-      glueTail (p.apvts, "glueTail", "Glue Tail"), glueHits (p.apvts, "glueHits", "Glue Hits")
+      glueTail (p.apvts, "glueTail", "Glue Tail"), glueHits (p.apvts, "glueHits", "Glue Hits"),
+      seqOn (p.apvts, "seqOn", "ON"), seqRepeats (p.apvts, "seqRepeats", "Repeats"), seqLength (p.apvts, "seqLength"),
+      seqMutate (p.apvts, "seqMutate", "Mutate", 2), seqSwap (p.apvts, "seqSwap", "Swap", 2),
+      seqRatchets (p.apvts, "seqRatchets", "Ratchets", 1), seqNote (p.apvts, "seqNote", "Transpose"),
+      stepGrid (p)
 {
-    const float savedScale = jlimit (0.6f, 1.5f, proc.editorScale.load()); // read before setResizable() can resize us
+    float savedScale = jlimit (0.6f, 1.5f, proc.editorScale.load()); // read before setResizable() can resize us
+    if (! proc.scaleFromProject && ! ShardSettings::hasDefaultScale())
+        if (auto* d = Desktop::getInstance().getDisplays().getPrimaryDisplay())
+            savedScale = jlimit (0.6f, savedScale, 0.92f * (float) d->userBounds.getHeight() / (float) H); // first open: fit the screen
     content.setLookAndFeel (&look);
     content.painter = [this] (Graphics& g) { paintContent (g); };
     addAndMakeVisible (content);
@@ -460,6 +610,10 @@ ShardEditor::ShardEditor (ShardProcessor& p)
     capStatus.setColour (Label::textColourId, pal::dim);
     capStatus.setJustificationType (Justification::centred);
 
+    seqPatternBtn.setTooltip (shardhelp::helpFor ("ui.seqPattern"));
+    seqPatternBtn.onClick = [this] { showPatternMenu(); };
+    for (Component* c : std::initializer_list<Component*> { &seqOn, &seqRepeats, &seqLength, &seqMutate, &seqSwap, &seqRatchets, &seqNote, &seqPatternBtn, &stepGrid })
+        content.addAndMakeVisible (c);
     for (Component* c : std::initializer_list<Component*> {
              &logo, &presetBtn, &prev, &next, &save, &undoBtn, &redoBtn, &varyBtn, &hitBtn, &vel, &out, &help, &message,
              &metalType, &metalKey, &metalMix, &metalTune, &metalDecay, &metalBright,
@@ -554,7 +708,7 @@ void ShardEditor::layout()
     }
 
     // ---- roll, hold, width + glue, capture
-    const int y3 = 630, h3 = H - 12 - y3;
+    const int y3 = 630, h3 = 860 - 12 - y3;
     rollArea = { 12, y3, 430, h3 };
     holdArea = { rollArea.getRight() + 10, y3, 360, h3 };
     glueArea = { holdArea.getRight() + 10, y3, 236, h3 };
@@ -578,6 +732,21 @@ void ShardEditor::layout()
         for (auto* k : { &widthLo, &widthHi, &spread }) k->setBounds (a.removeFromLeft (kw).reduced (2, 0));
         b.removeFromLeft (kw / 2);
         for (auto* k : { &glueTail, &glueHits }) k->setBounds (b.removeFromLeft (kw).reduced (2, 0));
+    }
+    {
+        seqArea = { 12, 860, W - 24, H - 12 - 860 };
+        auto r = seqArea.reduced (12, 0).withTrimmedTop (32).withTrimmedBottom (10);
+        auto left = r.removeFromLeft (430);
+        auto a = left.removeFromTop (28);
+        seqOn.setBounds (a.removeFromLeft (52)); a.removeFromLeft (8);
+        seqLength.setBounds (a.removeFromLeft (150)); a.removeFromLeft (8);
+        seqRepeats.setBounds (a.removeFromLeft (90)); a.removeFromLeft (8);
+        seqPatternBtn.setBounds (a);
+        left.removeFromTop (6);
+        const int kw = left.getWidth() / 4;
+        for (auto* k : { &seqMutate, &seqSwap, &seqRatchets, &seqNote }) k->setBounds (left.removeFromLeft (kw).reduced (2, 0));
+        r.removeFromLeft (14);
+        stepGrid.setBounds (r);
     }
     {
         auto r = capArea.reduced (12, 0).withTrimmedTop (32).withTrimmedBottom (10);
@@ -611,6 +780,7 @@ void ShardEditor::paintContent (Graphics& g)
     section (holdArea, "HOLD", pal::accent);
     section (glueArea, "WIDTH + GLUE", pal::accent);
     section (capArea, "CAPTURE", pal::accent);
+    section (seqArea, "SEQUENCER", pal::goldHi);
 }
 
 void ShardEditor::paint (Graphics& g) { g.fillAll (pal::bg); }
@@ -653,6 +823,7 @@ void ShardEditor::toggleCapture()
 void ShardEditor::timerCallback()
 {
     for (auto* c : cards) c->tick();
+    stepGrid.tick();
     const int v = proc.stateVersion.load();
     if (v != seenVersion)
     {
@@ -794,4 +965,35 @@ void ShardEditor::askPresetName()
 void ShardEditor::savePresetNamed (const String& name)
 {
     flash (proc.saveUserPreset (name) ? "Saved " + name + " with its sounds" : "Couldn't save that name");
+}
+
+void ShardEditor::showPatternMenu()
+{
+    PopupMenu m;
+    const auto names = ShardProcessor::starterPatternNames();
+    m.addSectionHeader ("Measured from the SRA tracks");
+    for (int i = 0; i < names.size(); ++i) m.addItem (1 + i, names[i]);
+    m.addSeparator();
+    m.addItem (100, "Copy bar 1 to the other bars");
+    m.addItem (1 + names.size() + 1, "Random");
+    m.addItem (1 + names.size(), "Clear");
+    Component::SafePointer<ShardEditor> safe (this);
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&seqPatternBtn), [safe] (int r) { if (safe != nullptr) safe->handlePatternMenu (r); });
+}
+
+void ShardEditor::handlePatternMenu (int r)
+{
+    if (r == 0) return;
+    proc.noteUserActivity();
+    if (r == 100)
+    {
+        auto p = proc.getPattern();
+        for (int k = 16; k < sf::kMaxSteps; ++k) p.steps[(size_t) k] = p.steps[(size_t) (k % 16)];
+        proc.setPattern (p);
+        flash ("Bar 1 copied to bars 2-4");
+        return;
+    }
+    proc.loadStarterPattern (r - 1);
+    const auto names = ShardProcessor::starterPatternNames();
+    flash (r - 1 < names.size() ? "Pattern: " + names[r - 1] + " (turn the sequencer on and press play)" : "Pattern changed");
 }

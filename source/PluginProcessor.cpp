@@ -29,6 +29,7 @@ juce::File folder() { return juce::File::getSpecialLocation (juce::File::userDoc
 juce::File presetsFolder() { auto f = folder().getChildFile ("Presets"); f.createDirectory(); return f; }
 bool helpTips() { const juce::ScopedLock l (settingsLock); return settingsFile().getBoolValue ("helpTips", true); }
 void setHelpTips (bool b) { const juce::ScopedLock l (settingsLock); settingsFile().setValue ("helpTips", b); }
+bool hasDefaultScale() { const juce::ScopedLock l (settingsLock); return settingsFile().containsKey ("defaultScale"); }
 float defaultScale() { const juce::ScopedLock l (settingsLock); return (float) juce::jlimit (0.6, 1.5, settingsFile().getDoubleValue ("defaultScale", 1.0)); }
 void setDefaultScale (float s) { const juce::ScopedLock l (settingsLock); settingsFile().setValue ("defaultScale", s); }
 } // namespace ShardSettings
@@ -63,8 +64,11 @@ ShardProcessor::ShardProcessor()
         defs.push_back (&d);
         raw.push_back (apvts.getRawParameterValue (d.id));
     }
+    const char* seqIds[] = { "seqOn", "seqLength", "seqMutate", "seqSwap", "seqRatchets", "seqRepeats", "seqNote" };
+    for (int i = 0; i < 7; ++i) seqRaw[i] = apvts.getRawParameterValue (seqIds[i]);
     formats.registerBasicFormats();
     editorScale = ShardSettings::defaultScale(); // a saved project overrides this
+    loadStarterPattern (0);
     setPools (std::make_shared<sf::PoolSet>());
     startTimer (100); // undo history, capture
 }
@@ -87,6 +91,8 @@ void ShardProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     sr = sampleRate;
     engine.prepare (sampleRate, std::min (std::max (32, samplesPerBlock), 2048));
+    sequencer.reset();
+    patternDirty = true;
     captureState = capIdle;
     const juce::SpinLock::ScopedLockType l (poolLock);
     if (pendingPools != nullptr) engine.setPools (pendingPools);
@@ -124,10 +130,39 @@ void ShardProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     }
 
     float bpm = 120.0f;
+    double ppq = 0.0;
+    bool playing = false, havePpq = false;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
+        {
             if (auto b = pos->getBpm()) bpm = (float) juce::jlimit (20.0, 400.0, *b);
+            if (auto q = pos->getPpqPosition()) { ppq = *q; havePpq = true; }
+            playing = pos->getIsPlaying();
+        }
     lastBpm = bpm;
+
+    // the sequencer: which steps start in this block
+    if (patternDirty.load())
+    {
+        const juce::SpinLock::ScopedTryLockType l (patternLock);
+        if (l.isLocked()) { sequencer.setPattern (pendingPattern); patternDirty = false; }
+    }
+    sf::SeqSettings seqSet;
+    seqSet.on = seqRaw[0]->load() > 0.5f;
+    seqSet.length = 16 << juce::jlimit (0, 2, (int) std::lround (seqRaw[1]->load()));
+    seqSet.mutate = seqRaw[2]->load() / 100.0f;
+    seqSet.swap = seqRaw[3]->load() / 100.0f;
+    seqSet.ratchets = seqRaw[4]->load();
+    seqSet.allowRepeats = seqRaw[5]->load() > 0.5f;
+    seqSet.note = 60 + (int) std::lround (seqRaw[6]->load());
+    const int numSeq = sequencer.process (ppq, bpm / 60.0 / sr, n, playing && havePpq, seqSet, seqEvents.data());
+    seqStep = sequencer.currentStep();
+    {
+        const auto& pl = sequencer.realisedSteps();
+        uint64_t lo = 0, hi = 0;
+        for (int k = 0; k < 32; ++k) { lo |= (uint64_t) pl[(size_t) k] << k; hi |= (uint64_t) pl[(size_t) (k + 32)] << k; }
+        seqPlayedLo = lo; seqPlayedHi = hi;
+    }
 
     // capture: start, and take the input before the output overwrites it
     if (captureState.load() == capArmed)
@@ -189,6 +224,18 @@ void ShardProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         engine.noteOn (note, vel, params, bpm);
         for (int l = 0; l < sf::kLayers; ++l) if (params.layer[l].on) ++hitFlash[l];
     };
+    auto seqHit = [&] (const sf::SeqEvent& e)
+    {
+        if (e.ratchet && params.rollCount == 0)
+        {
+            sf::Params r = params; // a short 3-hit stutter on 1/32s
+            r.rollCount = 2; r.rollDiv = 2; r.rollScatter = 0.0f; r.rollPitch = 0.0f; r.rollFade = 0.2f;
+            engine.noteOn (e.note, e.velocity, r, bpm, e.picks);
+        }
+        else engine.noteOn (e.note, e.velocity, params, bpm, e.picks);
+        for (int l = 0; l < sf::kLayers; ++l) if (params.layer[l].on) ++hitFlash[l];
+    };
+    int nextSeq = 0;
     {   // clicks on the editor's audition button
         int s1, z1, s2, z2;
         uiNoteFifo.prepareToRead (uiNoteFifo.getNumReady(), s1, z1, s2, z2);
@@ -202,10 +249,20 @@ void ShardProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
     for (const auto m : midi)
     {
         const auto msg = m.getMessage();
+        while (nextSeq < numSeq && seqEvents[(size_t) nextSeq].offset <= m.samplePosition)
+        {
+            renderTo (juce::jlimit (pos, n, seqEvents[(size_t) nextSeq].offset));
+            seqHit (seqEvents[(size_t) nextSeq++]);
+        }
         renderTo (juce::jlimit (pos, n, m.samplePosition));
         if (msg.isNoteOn()) hit (msg.getNoteNumber(), msg.getFloatVelocity());
         else if (msg.isNoteOff()) engine.noteOff (msg.getNoteNumber());
         else if (msg.isAllNotesOff() || msg.isAllSoundOff()) engine.allNotesOff();
+    }
+    while (nextSeq < numSeq)
+    {
+        renderTo (juce::jlimit (pos, n, seqEvents[(size_t) nextSeq].offset));
+        seqHit (seqEvents[(size_t) nextSeq++]);
     }
     renderTo (n);
     midi.clear();
@@ -452,6 +509,65 @@ juce::String ShardProcessor::takeMessage()
     return s;
 }
 
+// ================================================================ sequencer pattern
+sf::SeqPattern ShardProcessor::getPattern() const
+{
+    const juce::ScopedLock l (stateLock);
+    return pattern;
+}
+
+void ShardProcessor::setPattern (const sf::SeqPattern& p)
+{
+    {
+        const juce::ScopedLock l (stateLock);
+        pattern = p;
+    }
+    {
+        const juce::SpinLock::ScopedLockType l (patternLock);
+        pendingPattern = p;
+        patternDirty = true;
+    }
+    ++stateVersion;
+}
+
+juce::StringArray ShardProcessor::starterPatternNames() { return { "Saint", "Split Matter", "Taste of Metal", "Vessel (96 BPM)", "Native Sketches" }; }
+
+void ShardProcessor::loadStarterPattern (int index)
+{
+    // how often each 1/16 step had a hit in these tracks (measured, 8-bar local grid fits).
+    // Step 1 reads low because the kick lives below the band the onsets were measured in.
+    static const float density[5][16] = {
+        { .08f, .56f, .49f, .83f, .22f, .46f, .22f, .78f, .85f, .85f, .69f, .93f, .42f, .58f, .49f, .58f },
+        { .30f, .51f, .63f, .69f, .71f, .61f, .50f, .46f, .50f, .56f, .53f, .53f, .73f, .76f, .79f, .71f },
+        { .31f, .91f, .38f, .94f, .46f, .94f, .49f, .94f, .45f, .94f, .53f, .94f, .50f, .83f, .34f, .91f },
+        { .52f, .94f, .88f, .83f, .90f, 1.0f, .67f, .73f, .65f, .88f, .85f, .60f, .90f, .92f, .69f, .81f },
+        { .27f, .62f, .51f, .78f, .30f, .41f, .46f, .68f, .49f, .54f, .32f, .65f, .49f, .54f, .43f, .65f } };
+    const int n = starterPatternNames().size();
+    sf::SeqPattern p;
+    juce::Random r;
+    for (int k = 0; k < sf::kMaxSteps; ++k)
+    {
+        auto& st = p.steps[(size_t) k];
+        // a few sounds shared across steps, as the tracks reuse their sources
+        st.seed = sf::Sequencer::mixSeed ((uint32_t) (index * 31 + 1), (uint32_t) (k % 16) % 5);
+        if (index >= 0 && index < n)
+        {
+            const float d = density[index][k % 16];
+            const float on = index == 3 ? 0.8f : 0.55f; // Vessel is busy everywhere: only its strongest steps are written
+            st.on = d >= on;
+            st.chance = juce::jlimit (0.5f, 1.0f, d / 0.85f);
+            st.level = juce::jlimit (0.45f, 1.0f, 0.4f + 0.6f * d);
+        }
+        else if (index == n + 1)
+        {
+            st.on = r.nextFloat() < 0.5f;
+            st.level = 0.5f + 0.5f * r.nextFloat();
+            st.seed = (uint32_t) r.nextInt();
+        }
+    }
+    setPattern (p);
+}
+
 // ================================================================ presets
 const std::vector<ShardProcessor::FactoryPreset>& ShardProcessor::factoryPresets()
 {
@@ -489,16 +605,17 @@ const std::vector<ShardProcessor::FactoryPreset>& ShardProcessor::factoryPresets
     return all;
 }
 
-void ShardProcessor::resetToDefaults()
+void ShardProcessor::resetToDefaults (bool includeSequencer)
 {
-    for (auto& d : shard::paramTable()) setParam (d.id, d.def);
+    for (auto& d : shard::paramTable())
+        if (includeSequencer || ! d.id.startsWith ("seq")) setParam (d.id, d.def);
 }
 
 void ShardProcessor::applyFactoryPreset (int i)
 {
     const auto& all = factoryPresets();
     if (i < 0 || i >= (int) all.size()) return;
-    resetToDefaults();
+    resetToDefaults (false); // presets change the sound, not the sequencer
     for (auto& kv : all[(size_t) i].values) setParam (kv.first, kv.second);
     setPresetInfo (all[(size_t) i].name, i);
 }
@@ -685,6 +802,17 @@ juce::ValueTree ShardProcessor::stateTree (bool withPools, bool embedEverything)
     root.setProperty ("capTarget", capTarget, nullptr);
     root.setProperty ("capSlice", capSlice, nullptr);
     root.setProperty ("embedAll", embedAll, nullptr);
+    {
+        juce::ValueTree seq ("SEQ");
+        for (int k = 0; k < sf::kMaxSteps; ++k)
+        {
+            const auto& st = pattern.steps[(size_t) k];
+            seq.setProperty ("s" + juce::String (k), juce::String ((int) st.on) + "," + juce::String (st.level, 3) + "," + juce::String (st.chance, 3) + ","
+                                 + juce::String (st.pitch) + "," + juce::String ((int) st.ratchet) + "," + juce::String ((int) st.lock) + "," + juce::String ((juce::int64) st.seed),
+                             nullptr);
+        }
+        root.addChild (seq, -1, nullptr);
+    }
     if (withPools) root.addChild (poolsTree (embedEverything), -1, nullptr);
     return root;
 }
@@ -702,6 +830,25 @@ void ShardProcessor::applyStateTree (const juce::ValueTree& root, bool withPools
     capTarget = juce::jlimit (0, 3, (int) root.getProperty ("capTarget", capTarget));
     capSlice = (bool) root.getProperty ("capSlice", capSlice);
     embedAll = (bool) root.getProperty ("embedAll", embedAll);
+    if (auto seq = root.getChildWithName ("SEQ"); seq.isValid())
+    {
+        sf::SeqPattern p;
+        for (int k = 0; k < sf::kMaxSteps; ++k)
+        {
+            juce::StringArray f;
+            f.addTokens (seq.getProperty ("s" + juce::String (k)).toString(), ",", {});
+            if (f.size() < 7) continue;
+            auto& st = p.steps[(size_t) k];
+            st.on = f[0].getIntValue() != 0;
+            st.level = juce::jlimit (0.0f, 1.0f, f[1].getFloatValue());
+            st.chance = juce::jlimit (0.0f, 1.0f, f[2].getFloatValue());
+            st.pitch = juce::jlimit (-24, 24, f[3].getIntValue());
+            st.ratchet = f[4].getIntValue() != 0;
+            st.lock = f[5].getIntValue() != 0;
+            st.seed = (uint32_t) f[6].getLargeIntValue();
+        }
+        setPattern (p);
+    }
     if (withPools)
     {
         auto pt = root.getChildWithName ("POOLS");
@@ -728,6 +875,7 @@ void ShardProcessor::setStateInformation (const void* data, int sizeInBytes)
     if (! t.hasType ("SHARDFALL")) return;
     const juce::ScopedLock l (stateLock);
     editorScale = juce::jlimit (0.6f, 1.5f, (float) t.getProperty ("uiScale", editorScale.load()));
+    scaleFromProject = t.hasProperty ("uiScale");
     presetName = t.getProperty ("preset", "Init").toString();
     factoryIndex = (int) t.getProperty ("factoryIndex", -1);
     applyStateTree (t, true);
@@ -749,6 +897,7 @@ uint64_t ShardProcessor::fullHash() const
     }
     mix ((uint64_t) (uintptr_t) currentPools().get());
     mix ((uint64_t) presetName.hashCode64());
+    mix (pattern.hash());
     return h;
 }
 

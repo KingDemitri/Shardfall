@@ -119,12 +119,35 @@ private:
     bool shownOn = true;
 };
 
+// ============================================================ the sequencer's step grid
+class StepGrid : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit StepGrid (ShardProcessor&);
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void tick();
+    void showStepMenu (int step);
+    void handleStepMenu (int step, int result);
+    juce::Rectangle<float> cellBounds (int step) const;
+    int stepAt (juce::Point<float>) const;
+    int length() const;
+private:
+    ShardProcessor& proc;
+    int shownStep = -2, dragStep = -1;
+    uint64_t shownLo = 0, shownHi = 0, shownHash = 0;
+    float dragStartLevel = 0.0f;
+    bool dragged = false;
+};
+
 // ============================================================ editor
 class ShardEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     static constexpr int W = 1300;
-    static constexpr int H = 872;
+    static constexpr int H = 1062;
 
     explicit ShardEditor (ShardProcessor&);
     ~ShardEditor() override;
@@ -175,6 +198,12 @@ private:
     ParamToggle holdOn; ParamCombo holdChop; Knob holdLoop, holdDuty, holdStep, holdScan, release;
     // width + glue
     Knob widthLo, widthHi, spread, glueTail, glueHits;
+    // sequencer
+    ParamToggle seqOn, seqRepeats; Segmented seqLength; Knob seqMutate, seqSwap, seqRatchets, seqNote;
+    juce::TextButton seqPatternBtn { "Patterns" };
+    StepGrid stepGrid;
+    void showPatternMenu();
+    void handlePatternMenu (int result);
     // capture
     juce::TextButton capIn { "Input" }, capOwn { "Own out" }, capRec { "Record" };
     juce::ComboBox capLength, capTarget;
@@ -190,5 +219,5 @@ private:
     std::unique_ptr<juce::TooltipWindow> tips;
     bool sizeReady = false, hitDown = false;
     int seenVersion = -1, messageTicks = 0;
-    juce::Rectangle<int> metalArea, crushArea, shapeArea, rollArea, holdArea, glueArea, capArea;
+    juce::Rectangle<int> metalArea, crushArea, shapeArea, rollArea, holdArea, glueArea, capArea, seqArea;
 };

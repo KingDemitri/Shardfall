@@ -127,6 +127,15 @@ inline const std::vector<ParamDef>& paramTable()
         fl ("glueTail", "Glue Tail", 0, 100, 60, 0, "%", [] (P& p, float x) { p.glueTail = x / 100; });
         fl ("glueHits", "Glue Hits", 0, 100, 0, 0, "%", [] (P& p, float x) { p.glueHits = x / 100; });
 
+        // ---- sequencer (its settings; the step pattern itself is saved with the state, not as parameters)
+        ch ("seqOn", "Sequencer", offOn(), 0, [] (P&, float) {});
+        ch ("seqLength", "Sequencer Length", { "16", "32", "64" }, 0, [] (P&, float) {});
+        fl ("seqMutate", "Sequencer Mutate", 0, 50, 30, 0, "%", [] (P&, float) {});
+        fl ("seqSwap", "Sequencer Swap", 0, 100, 30, 0, "%", [] (P&, float) {});
+        fl ("seqRatchets", "Sequencer Ratchets", 0.0f, 4.0f, 1.0f, 0, "/bar", [] (P&, float) {});
+        ch ("seqRepeats", "Sequencer Exact Repeats", offOn(), 0, [] (P&, float) {});
+        fl ("seqNote", "Sequencer Transpose", -24.0f, 24.0f, 0.0f, 0, "st", [] (P&, float) {});
+
         // ---- global
         fl ("velSens", "Velocity", 0, 100, 60, 0, "%", [] (P& p, float x) { p.velSens = x / 100; });
         fl ("outGain", "Output", -36.0f, 12.0f, 0.0f, 0, "dB", [] (P& p, float x) { p.outDb = x; });

@@ -67,6 +67,16 @@ inline const std::map<juce::String, juce::String>& table()
         { "spread", "Pans each hit to a random spot. 0% keeps every hit centred." },
         { "glueTail", "3-band upward and downward compression on the tail bus (Tail layer, metal ring, Hold mode). It holds the tail up like the squashed SRA tails. On by default, because those sounds measured squashed." },
         { "glueHits", "The same compression on the hit bus (Transient, Body, Shimmer). Off by default: the punchy SRA hits measured unsquashed." },
+        // sequencer
+        { "seqOn", "Plays the step pattern in time with your project (press play in FL). Each step plays a hit; MIDI notes still work alongside it." },
+        { "seqLength", "Pattern length in 1/16 steps: 16 is one bar, 32 two bars, 64 four bars." },
+        { "seqMutate", "How much of the pattern changes from one time round to the next. The SRA tracks change about 20-40% of their steps every bar and almost never repeat a bar exactly. 0% plays exactly what you wrote." },
+        { "seqSwap", "Chance a hit uses a different sound from its step's usual one. 30% makes about half the steps sound different a bar later, like the SRA tracks." },
+        { "seqRatchets", "About this many short stutters (3 hits on 1/32s) per bar, on random steps. SRA averages about one per bar." },
+        { "seqRepeats", "Off: if a bar comes out exactly like the bar before, one step is changed (the SRA tracks almost never repeat a bar). On: exact repeats are allowed (Taste of Metal repeats more)." },
+        { "seqNote", "Transposes the whole pattern in semitones (layers with Key on, and the metal, follow it)." },
+        { "ui.seqGrid", "The pattern. Click a step to turn it on or off; drag up or down to set its level. Right-click for its chance, pitch, ratchet and sound options. The bright frame is the step playing now; dimmed steps are skipped this time round." },
+        { "ui.seqPattern", "Starter patterns measured from the SRA tracks (which steps they hit, and how often), plus clear and random." },
         // global
         { "velSens", "How much playing softer makes the hit quieter. 0% ignores velocity." },
         { "outGain", "Final volume." },

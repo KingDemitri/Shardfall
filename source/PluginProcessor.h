@@ -10,6 +10,7 @@ juce::File folder();
 juce::File presetsFolder();
 bool helpTips();
 void setHelpTips (bool);
+bool hasDefaultScale();
 float defaultScale();
 void setDefaultScale (float);
 }
@@ -67,11 +68,20 @@ public:
     bool capSlice = true;
     static juce::StringArray captureLengths();
 
+    // ---- sequencer pattern (message thread; the audio thread gets copies)
+    sf::SeqPattern getPattern() const;
+    void setPattern (const sf::SeqPattern&);
+    static juce::StringArray starterPatternNames();
+    void loadStarterPattern (int index);       // also: index == names.size() clears, +1 makes a random one
+    std::atomic<int> seqStep { -1 };            // the step playing now, for the editor
+    std::atomic<uint64_t> seqPlayedLo { 0 }, seqPlayedHi { 0 }; // which steps play this time round
+    bool scaleFromProject = false;              // the window size came from a project (don't fit it to the screen)
+
     // ---- presets
     struct FactoryPreset { juce::String category, name; std::vector<std::pair<const char*, float>> values; };
     static const std::vector<FactoryPreset>& factoryPresets();
     void applyFactoryPreset (int i);
-    void resetToDefaults();
+    void resetToDefaults (bool includeSequencer = true);
     bool saveUserPreset (const juce::String& name);
     bool loadUserPreset (const juce::File&);
     // the preset name is read by the editor and by host saves on other threads: always go through these
@@ -125,6 +135,13 @@ private:
     std::atomic<bool> userTouched { false }, historyResetPending { true };
 
     sf::Engine engine;
+    sf::Sequencer sequencer;
+    sf::SeqPattern pattern;                     // under stateLock
+    juce::SpinLock patternLock;
+    sf::SeqPattern pendingPattern;
+    std::atomic<bool> patternDirty { true };
+    std::atomic<float>* seqRaw[7] {};
+    std::array<sf::SeqEvent, sf::Sequencer::kMaxEvents> seqEvents {};
     std::vector<const ParamDef*> defs;
     std::vector<std::atomic<float>*> raw;
 
