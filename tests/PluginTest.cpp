@@ -489,6 +489,56 @@ static void testInstantDestroy()
     CHECK (true, "20 instances created, loaded and destroyed at once without a crash");
 }
 
+
+// local only: SF_REEL=1 with SF_SOUNDS renders every preset on a 136 BPM pattern into one WAV
+static void renderReel (const File& outDir)
+{
+    const double sr = 48000, bpm = 136, step = 60.0 / bpm / 4.0;
+    auto p = make (sr, 256);
+    FakeHead head; head.bpm = bpm; p->setPlayHead (&head);
+    loadRealSounds (*p);
+    const auto& fp = ShardProcessor::factoryPresets();
+    AudioBuffer<float> reel (2, 1);
+    std::vector<float> L, R;
+    for (int i = 0; i < (int) fp.size(); ++i)
+    {
+        p->applyFactoryPreset (i);
+        const bool hold = p->getParam ("holdOn") > 0.5f;
+        struct N { int st, note, len; };
+        std::vector<N> pat;
+        if (hold) pat = { { 0, 60, 7 }, { 8, 63, 7 }, { 16, 58, 15 } };
+        else for (int s : { 0, 3, 6, 8, 10, 12, 14, 15, 16, 19, 22, 24, 26, 28, 30, 31 }) pat.push_back ({ s, s == 10 || s == 26 ? 63 : (s == 22 ? 55 : 60), 1 });
+        const int total = (int) ((32 * step + 1.2) * sr);
+        AudioBuffer<float> buf (2, 256);
+        for (int pos = 0; pos < total; pos += 256)
+        {
+            MidiBuffer m;
+            for (auto& n : pat)
+            {
+                const int on = (int) (n.st * step * sr), off = (int) ((n.st + n.len) * step * sr);
+                if (on >= pos && on < pos + 256) m.addEvent (MidiMessage::noteOn (1, n.note, (uint8) 115), on - pos);
+                if (off >= pos && off < pos + 256) m.addEvent (MidiMessage::noteOff (1, n.note), off - pos);
+            }
+            buf.clear();
+            p->processBlock (buf, m);
+            for (int k = 0; k < 256; ++k) { L.push_back (buf.getSample (0, k)); R.push_back (buf.getSample (1, k)); }
+        }
+        std::cout << "  reel " << i + 1 << ": " << fp[(size_t) i].category << " / " << fp[(size_t) i].name << " at " << String ((double) (L.size() - (size_t) total) / sr, 1) << " s" << std::endl;
+        MidiBuffer off; off.addEvent (MidiMessage::allNotesOff (1), 0); buf.clear(); p->processBlock (buf, off);
+        run (*p, 2.0, sr, 256, nullptr, false);
+        for (int k = 0; k < (int) (0.6 * sr); ++k) { L.push_back (0); R.push_back (0); }
+    }
+    reel.setSize (2, (int) L.size());
+    for (int k = 0; k < (int) L.size(); ++k) { reel.setSample (0, k, L[(size_t) k] * 0.75f); reel.setSample (1, k, R[(size_t) k] * 0.75f); }
+    auto f = outDir.getChildFile ("reel.wav");
+    f.deleteFile();
+    std::unique_ptr<OutputStream> os (new FileOutputStream (f));
+    WavAudioFormat fmt;
+    if (auto w = fmt.createWriterFor (os, AudioFormatWriterOptions{}.withSampleRate (sr).withNumChannels (2).withBitsPerSample (24)))
+        w->writeFromAudioSampleBuffer (reel, 0, reel.getNumSamples());
+    p->setPlayHead (nullptr);
+}
+
 // ---------------------------------------------------------------------------------------------
 struct AudioThread : Thread
 {
@@ -717,6 +767,7 @@ int main (int argc, char** argv)
     const bool presetsOnly = SystemStats::getEnvironmentVariable ("SF_PRESETS_ONLY", {}).isNotEmpty();
     std::cout << "==== Shardfall ====" << std::endl;
     if (presetsOnly) { testPresets(); return failures == 0 ? 0 : 1; }
+    if (SystemStats::getEnvironmentVariable ("SF_REEL", {}).isNotEmpty()) { renderReel (outDir); return 0; }
 
     testHelpCoverage();
     testPlaysAndPools();
